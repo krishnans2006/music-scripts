@@ -22,9 +22,8 @@ UNAVAILABLE = re.compile(
 )
 ARTIST_SUFFIX = re.compile(r"\s+(?:- Topic|Official(?: Artist Channel)?|Videos)$", re.IGNORECASE)
 TITLE_DETAILS = re.compile(
-    r"\s*\((?:(?:feat(?:uring)?\.?|ft\.?)\s+(?P<feature>[^)]+)"
-    r"|remaster(?:ed)?(?:\s+(?P<remaster>\d{4}))?"
-    r"|studio(?: version| recording\b[^)]*)?)\)",
+    r"\s*\((?:(?:feat(?:uring)?\.?|ft\.?)\s+[^)]+"
+    r"|remaster(?:ed)?(?:\s+\d{4})?|studio(?: version| recording\b[^)]*)?)\)",
     re.IGNORECASE,
 )
 
@@ -77,54 +76,53 @@ def download(video_ids, options):
     return unavailable
 
 
-def key(text):
-    return "".join(char for char in unicodedata.normalize("NFKC", text).casefold() if char.isalnum())
+def normalized_text(text):
+    return " ".join(unicodedata.normalize("NFKC", text).casefold().split())
 
 
-def title_details(title):
-    return {
-        match.lastgroup: key(match[match.lastgroup])
-        for match in TITLE_DETAILS.finditer(title)
-        if match.lastgroup
-    }
+def artist_matches(catalog, song, artist_key, channel_id):
+    credits = song.get("artists")
+    if not credits:
+        video_id = song["videoId"]
+        try:
+            video = catalog.get_song(video_id).get("videoDetails") or {}
+        except (RequestException, YTMusicError) as error:
+            print(f"Could not verify the artist for {video_id}: {error}", file=sys.stderr)
+            return False
+        credits = [{"id": video.get("channelId"), "name": video.get("author")}]
+    return all(
+        (channel_id and credit.get("id") == channel_id)
+        or normalized_text(credit.get("name") or "") == artist_key
+        for credit in credits
+    )
 
 
 def search_candidates(catalog, video_id, title, artist, duration, channel_id):
     if not (title and artist and duration):
         return []
 
-    artist_key = key(artist)
-    search_title = TITLE_DETAILS.sub("", title)
-    title_key = key(search_title)
-    details = title_details(title)
-    matches = []
-    for song in catalog.search(f"{artist} {search_title}", filter="songs", limit=10):
-        alternative = song.get("videoId")
-        length = song.get("duration_seconds")
-        if not alternative or alternative == video_id or length is None or abs(length - duration) > 5:
-            continue
-        candidate_title = song.get("title") or ""
-        if key(TITLE_DETAILS.sub("", candidate_title)) != title_key:
-            continue
-        candidate_details = title_details(candidate_title)
-        if any(details[name] != candidate_details[name] for name in details.keys() & candidate_details.keys()):
-            continue
+    title_key = normalized_text(title)
+    artist_key = normalized_text(artist)
+    if not (title_key and artist_key):
+        return []
 
-        credits = song.get("artists")
-        if not credits:
-            try:
-                video = catalog.get_song(alternative).get("videoDetails") or {}
-            except (RequestException, YTMusicError) as error:
-                print(f"Could not verify the artist for {alternative}: {error}", file=sys.stderr)
+    search_title = TITLE_DETAILS.sub("", title)
+    quoted_title = title.replace('"', " ")
+    quoted_artist = artist.replace('"', " ")
+    for query in (f"{artist} {search_title}", f'"{quoted_title}" "{quoted_artist}"'):
+        matches = []
+        for song in catalog.search(query, filter="songs", limit=10):
+            alternative = song.get("videoId")
+            length = song.get("duration_seconds")
+            if not alternative or alternative == video_id or length is None or abs(length - duration) > 2:
                 continue
-            credits = [{"id": video.get("channelId"), "name": video.get("author")}]
-        if any(
-            (channel_id and credit.get("id") == channel_id)
-            or key(credit.get("name") or "") == artist_key
-            for credit in credits
-        ):
-            matches.append(alternative)
-    return matches
+            if normalized_text(song.get("title") or "") != title_key:
+                continue
+            if artist_matches(catalog, song, artist_key, channel_id):
+                matches.append(alternative)
+        if matches:
+            return matches
+    return []
 
 
 def candidates(catalog, source):
