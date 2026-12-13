@@ -7,6 +7,9 @@ set -e
 PLAYLIST_URLS=(
     "https://music.youtube.com/playlist?list=LM"
     "https://music.youtube.com/playlist?list=PLdRk0edErpmASvp1jwflNbSgbiLRrG6q1" # Christmas
+    "https://music.youtube.com/playlist?list=PLdRk0edErpmCY2rGrg2tfGhUpzKu6Bxjz" # Instrumental
+    "https://music.youtube.com/playlist?list=PLdRk0edErpmDRqTc19niWyCTw3bmiAzQT" # India
+    "https://music.youtube.com/playlist?list=PLdRk0edErpmCjEWVsOHMmzIDeRbGmnxK8" #
 )
 FIREFOX_PROFILE_DIR="~/.config/zen/default"
 
