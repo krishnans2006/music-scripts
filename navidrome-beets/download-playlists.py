@@ -22,10 +22,13 @@ UNAVAILABLE = re.compile(
 )
 ARTIST_SUFFIX = re.compile(r"\s+(?:- Topic|Official(?: Artist Channel)?|Videos)$", re.IGNORECASE)
 TITLE_DETAILS = re.compile(
-    r"\s*\((?:(?:feat(?:uring)?\.?|ft\.?)\s+[^)]+"
-    r"|remaster(?:ed)?(?:\s+\d{4})?|studio(?: version| recording\b[^)]*)?)\)",
+    r"\s*\((?:(?:feat(?:uring)?\.?|ft\.?)\s+(?P<feature>[^)]+)"
+    r"|remaster(?:ed)?(?:\s+\d{4})?"
+    r"|studio(?: version| recording\b(?P<studio>[^)]*))?)\)",
     re.IGNORECASE,
 )
+ARTIST_SEPARATOR = re.compile(r"\s*(?:,|&|\band\b)\s*")
+MAX_DURATION_DIFF = 5
 
 
 def archived_ids():
@@ -80,6 +83,19 @@ def normalized_text(text):
     return " ".join(unicodedata.normalize("NFKC", text).casefold().split())
 
 
+def title_details(title):
+    """Keep explicit featured artists and studio recording descriptions for comparison."""
+    return {
+        match.lastgroup: detail
+        for match in TITLE_DETAILS.finditer(title)
+        if match.lastgroup and (detail := normalized_text(match[match.lastgroup]))
+    }
+
+
+def artist_credit_key(artist):
+    return tuple(filter(None, ARTIST_SEPARATOR.split(normalized_text(artist))))
+
+
 def artist_matches(catalog, song, artist_key, channel_id):
     credits = song.get("artists")
     if not credits:
@@ -90,64 +106,95 @@ def artist_matches(catalog, song, artist_key, channel_id):
             print(f"Could not verify the artist for {video_id}: {error}", file=sys.stderr)
             return False
         credits = [{"id": video.get("channelId"), "name": video.get("author")}]
-    return all(
-        (channel_id and credit.get("id") == channel_id)
-        or normalized_text(credit.get("name") or "") == artist_key
-        for credit in credits
-    )
+    lead = credits[0]
+    if channel_id and lead.get("id") == channel_id:
+        return True
+    lead_key = artist_credit_key(lead.get("name") or "")
+    full_key = artist_credit_key(" & ".join(credit.get("name") or "" for credit in credits))
+    return artist_key in (lead_key, full_key)
 
 
 def search_candidates(catalog, video_id, title, artist, duration, channel_id):
+    """Return alternative IDs with their title tier and duration difference."""
     if not (title and artist and duration):
-        return []
+        return {}
 
     title_key = normalized_text(title)
-    artist_key = normalized_text(artist)
-    if not (title_key and artist_key):
-        return []
-
+    artist = ARTIST_SUFFIX.sub("", artist)
+    artist_key = artist_credit_key(artist)
     search_title = TITLE_DETAILS.sub("", title)
+    base_title_key = normalized_text(search_title)
+    if not (base_title_key and artist_key):
+        return {}
+
+    details = title_details(title)
     quoted_title = title.replace('"', " ")
     quoted_artist = artist.replace('"', " ")
-    for query in (f"{artist} {search_title}", f'"{quoted_title}" "{quoted_artist}"'):
-        matches = []
-        for song in catalog.search(query, filter="songs", limit=10):
+    matches = {}
+    lookup_error = None
+    queries = (f"{artist} {search_title}", f'"{quoted_title}" "{quoted_artist}"')
+    for query in queries:
+        try:
+            songs = catalog.search(query, filter="songs", limit=10)
+        except (RequestException, YTMusicError) as error:
+            lookup_error = error
+            continue
+        for song in songs:
             alternative = song.get("videoId")
             length = song.get("duration_seconds")
-            if not alternative or alternative == video_id or length is None or abs(length - duration) > 2:
+            if not alternative or alternative == video_id or length is None:
                 continue
-            if normalized_text(song.get("title") or "") != title_key:
+            gap = abs(length - duration)
+            if gap > MAX_DURATION_DIFF:
+                continue
+            candidate_title = song.get("title") or ""
+            relaxed = normalized_text(candidate_title) != title_key
+            if relaxed:
+                if normalized_text(TITLE_DETAILS.sub("", candidate_title)) != base_title_key:
+                    continue
+                candidate_details = title_details(candidate_title)
+                if any(
+                    details[key] != candidate_details[key]
+                    for key in details.keys() & candidate_details.keys()
+                ):
+                    continue
+            rank = (relaxed, gap)
+            if alternative in matches and matches[alternative] <= rank:
                 continue
             if artist_matches(catalog, song, artist_key, channel_id):
-                matches.append(alternative)
-        if matches:
-            return matches
-    return []
+                matches[alternative] = rank
+    if not matches and lookup_error is not None:
+        raise lookup_error
+    return matches
 
 
 def candidates(catalog, source):
     video_id = source["id"]
     title = source.get("title") or ""
     artist = source.get("artist") or source.get("channel") or source.get("uploader") or ""
-    artist = ARTIST_SUFFIX.sub("", artist)
     duration = source.get("duration")
     channel_id = source.get("channel_id")
     metadata = (title, artist, duration, channel_id)
     matches = search_candidates(catalog, video_id, *metadata)
-    if matches:
+    if any(not relaxed for relaxed, _ in matches.values()):
         return matches
 
     # A playlist uploader can differ from the recording's catalog artist.
-    original = catalog.get_song(video_id).get("videoDetails") or {}
-    enriched = (
-        title or original.get("title"),
-        original.get("author") or artist,
-        duration or int(original.get("lengthSeconds") or 0),
-        original.get("channelId") or channel_id,
-    )
-    if enriched == metadata:
-        return []
-    return search_candidates(catalog, video_id, *enriched)
+    try:
+        original = catalog.get_song(video_id).get("videoDetails") or {}
+        enriched = (
+            title or original.get("title"),
+            original.get("author") or artist,
+            duration or int(original.get("lengthSeconds") or 0),
+            original.get("channelId") or channel_id,
+        )
+        if enriched != metadata:
+            for alternative, rank in search_candidates(catalog, video_id, *enriched).items():
+                matches[alternative] = min(matches.get(alternative, rank), rank)
+    except (RequestException, YTMusicError):
+        if not matches:
+            raise
+    return matches
 
 
 def resolve(plans, selected, unavailable, downloaded, options):
@@ -161,8 +208,12 @@ def resolve(plans, selected, unavailable, downloaded, options):
             print(f"Catalog lookup failed for {video_id}: {error}", file=sys.stderr)
             continue
 
-        # Reuse an existing download before fetching another catalog upload.
-        for alternative in sorted(dict.fromkeys(alternatives), key=lambda vid: vid not in downloaded):
+        # Try exact titles first. Within each tier, prefer an archived upload.
+        def priority(video_id):
+            relaxed, gap = alternatives[video_id]
+            return relaxed, video_id not in downloaded, gap
+
+        for alternative in sorted(alternatives, key=priority):
             if alternative not in downloaded:
                 download([alternative], options)
                 downloaded.update(archived_ids())
