@@ -6,6 +6,7 @@ navidrome.py - Beets companion plugin for Navidrome integration.
    - Cleans generic feature/edition/video noise from title queries and distance checks.
    - Matches artist against canonical artist, credit name, or collaborator list (e.g. MILEY -> Miley Cyrus).
    - Evaluates track distance using primary artist and clean title.
+   - Prevents automatic matches between explicitly different recording versions.
 2. Enhanced LastGenre lookup for multi-artist collaborations & root genres:
    - Hooks LastFmClient and artist stage to resolve primary artist / collaborators on collaborations.
    - Adds 'folk' to the genre whitelist so acoustic/indie folk artists resolve cleanly.
@@ -27,7 +28,7 @@ import unicodedata
 from collections import defaultdict
 from pathlib import Path
 
-from beets import ui
+from beets import config, ui
 from beets.plugins import BeetsPlugin
 from beets.autotag import match, TrackInfo
 from beets.autotag.distance import string_dist
@@ -38,6 +39,11 @@ import beetsplug.musicbrainz as mb
 
 YOUTUBE_URL = re.compile(
     r"https?://(?:www\.|music\.)?youtube\.com/watch\?v=([A-Za-z0-9_-]{11})(?:[&#]|$)"
+)
+TITLE_SUFFIX = re.compile(r"\s*(\([^()]+\)|\[[^\[\]]+\])$")
+NON_VERSION_SUFFIX = re.compile(
+    r"(?:featuring|feat\.?|ft\.?|from)\s+.+|"
+    r"official|(?:official\s+)?(?:(?:music|lyrics?)\s+video|video|audio|visualizer|lyrics?)"
 )
 
 
@@ -59,6 +65,18 @@ def clean_title_for_matching(title: str) -> str:
         flags=re.IGNORECASE
     ).strip()
     return cleaned if cleaned else title
+
+
+def title_and_version_labels(title: str | None) -> tuple[str, set[str]]:
+    """Keep meaningful suffixes separate from the title used for fuzzy matching."""
+    title = unicodedata.normalize("NFKC", title or "").rstrip()
+    versions = set()
+    while suffix := TITLE_SUFFIX.search(title):
+        label = " ".join(suffix[1][1:-1].casefold().split())
+        if label and not NON_VERSION_SUFFIX.fullmatch(label):
+            versions.add(label)
+        title = title[:suffix.start()]
+    return " ".join(clean_title_for_matching(title).casefold().split()), versions
 
 
 def get_effective_artist_title(artist: str, title: str) -> tuple[str, str]:
@@ -166,7 +184,20 @@ def _smart_track_distance(item: Item, track_info: TrackInfo, incl_artist: bool =
         data_source=track_info.data_source,
         data_url=track_info.data_url,
     )
-    return _orig_track_distance(temp_item, temp_info, incl_artist)
+    distance = _orig_track_distance(temp_item, temp_info, incl_artist)
+
+    source_title, source_versions = title_and_version_labels(eff_name)
+    candidate_title, candidate_versions = title_and_version_labels(track_info.title)
+    # Missing labels are ambiguous. Penalize cases where both sides specify
+    # a different version of the same title.
+    if (
+        source_title
+        and source_title == candidate_title
+        and source_versions - candidate_versions
+        and candidate_versions - source_versions
+    ):
+        distance.add("track_version", 1.0)
+    return distance
 
 
 match.track_distance = _smart_track_distance
@@ -236,6 +267,12 @@ except ImportError:
 class NavidromePlugin(BeetsPlugin):
     def __init__(self):
         super().__init__()
+        config["match"].add(
+            {
+                "distance_weights": {"track_version": 3.0},
+                "max_rec": {"track_version": "medium"},
+            }
+        )
         self._log.info("Navidrome plugin active: multi-artist, genre enhancement, harmonization, and playlists enabled")
         self.register_listener("import_begin", self.on_import_begin)
         self.register_listener("item_imported", self.on_item_imported)
