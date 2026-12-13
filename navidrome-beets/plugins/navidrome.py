@@ -188,22 +188,16 @@ try:
     _orig_lastfm_fetch = lg.LastFmClient.fetch
 
     def _smart_lastfm_fetch(self, kind: str, obj, *args: str):
-        res = _orig_lastfm_fetch(self, kind, obj, *args)
-        if res:
-            return res
+        genres = _orig_lastfm_fetch(self, kind, obj, *args)
+        if genres or kind != "track" or args:
+            return genres
 
-        # If track lookup returned empty, try primary artist and cleaned title
-        if not args and hasattr(obj, "artist"):
-            primary_art = get_primary_artist(obj.artist)
-            clean_tit = getattr(obj, "title", "")
-            if clean_tit:
-                clean_tit = clean_title_for_matching(clean_tit)
-            if kind == "track" and (primary_art != obj.artist or clean_tit != getattr(obj, "title", "")):
-                method, _ = self.FETCH_METHODS[kind]
-                res = self._last_lookup(kind, method, primary_art, clean_tit)
-                if res:
-                    return res
-        return res
+        # If track lookup returned empty, try the primary artist and cleaned title.
+        primary_artist = get_primary_artist(obj.artist)
+        clean_title = clean_title_for_matching(obj.title)
+        if (primary_artist, clean_title) != (obj.artist, obj.title):
+            return _orig_lastfm_fetch(self, kind, obj, primary_artist, clean_title)
+        return genres
 
     lg.LastFmClient.fetch = _smart_lastfm_fetch
 
