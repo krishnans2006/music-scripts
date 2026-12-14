@@ -7,6 +7,7 @@ navidrome.py - Beets companion plugin for Navidrome integration.
    - Matches artist against canonical artist, credit name, or collaborator list (e.g. MILEY -> Miley Cyrus).
    - Evaluates track distance using primary artist and clean title.
    - Prevents automatic matches between explicitly different recording versions.
+   - Checks explicit title languages against the MusicBrainz work's lyrics language.
 2. Enhanced LastGenre lookup for multi-artist collaborations & root genres:
    - Hooks LastFmClient and artist stage to resolve primary artist / collaborators on collaborations.
    - Adds 'folk' to the genre whitelist so acoustic/indie folk artists resolve cleanly.
@@ -27,6 +28,8 @@ import re
 import unicodedata
 from collections import defaultdict
 from pathlib import Path
+
+from pycountry import languages
 
 from beets import config, ui
 from beets.plugins import BeetsPlugin
@@ -77,6 +80,25 @@ def title_and_version_labels(title: str | None) -> tuple[str, set[str]]:
             versions.add(label)
         title = title[:suffix.start()]
     return " ".join(clean_title_for_matching(title).casefold().split()), versions
+
+
+def language_code(value: str, *, name_only: bool = False) -> str | None:
+    """Resolve language names and ISO codes, excluding unspecified languages."""
+    value = value.strip().casefold()
+    language = languages.get(name=value)
+    if not language and not name_only:
+        language = (
+            languages.get(alpha_3=value)
+            or languages.get(alpha_2=value)
+            or languages.get(bibliographic=value)
+        )
+    if language and language.alpha_3 not in {"und", "mul", "mis", "zxx"}:
+        return language.alpha_3
+    return None
+
+
+def version_languages(labels: set[str]) -> set[str]:
+    return {code for label in labels if (code := language_code(label, name_only=True))}
 
 
 def get_effective_artist_title(artist: str, title: str) -> tuple[str, str]:
@@ -188,6 +210,16 @@ def _smart_track_distance(item: Item, track_info: TrackInfo, incl_artist: bool =
 
     source_title, source_versions = title_and_version_labels(eff_name)
     candidate_title, candidate_versions = title_and_version_labels(track_info.title)
+    source_languages = version_languages(source_versions)
+    if not source_languages and (code := language_code(item.language)):
+        source_languages = {code}
+    candidate_languages = version_languages(candidate_versions)
+    if code := language_code(track_info.get("language") or ""):
+        candidate_languages = {code}
+    # Don't auto-apply a candidate that doesn't confirm an explicit source language.
+    if source_languages and source_languages.isdisjoint(candidate_languages):
+        distance.add("track_language", 1.0)
+
     # Missing labels are ambiguous. Penalize cases where both sides specify
     # a different version of the same title.
     if (
@@ -269,14 +301,26 @@ class NavidromePlugin(BeetsPlugin):
         super().__init__()
         config["match"].add(
             {
-                "distance_weights": {"track_version": 3.0},
-                "max_rec": {"track_version": "medium"},
+                "distance_weights": {"track_version": 3.0, "track_language": 4.0},
+                "max_rec": {"track_version": "medium", "track_language": "medium"},
             }
         )
         self._log.info("Navidrome plugin active: multi-artist, genre enhancement, harmonization, and playlists enabled")
+        self.register_listener("mb_track_extract", self.on_mb_track_extract)
         self.register_listener("import_begin", self.on_import_begin)
         self.register_listener("item_imported", self.on_item_imported)
         self.register_listener("import", self.on_import_finished)
+
+    def on_mb_track_extract(self, data):
+        # Release language describes the track listing, not the sung audio.
+        codes = set()
+        for relation in data.get("work_relations", []):
+            if relation["type"] != "performance":
+                continue
+            work = relation["work"]
+            values = work.get("languages") or [work.get("language")]
+            codes.update(code for value in values if value and (code := language_code(value)))
+        return {"language": codes.pop()} if len(codes) == 1 else {}
 
     def commands(self):
         command = ui.Subcommand("yt-playlists", help="generate M3U8 files from YouTube playlist order")

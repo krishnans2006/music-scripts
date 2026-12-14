@@ -65,6 +65,7 @@
               python.pkgs.yt-dlp
               python.pkgs.beets
               python.pkgs.mutagen
+              python.pkgs.pycountry
               python.pkgs.ytmusicapi
 
               python.pkgs.rich
