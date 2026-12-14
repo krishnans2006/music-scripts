@@ -29,12 +29,12 @@ from pathlib import Path
 
 from pycountry import languages
 
-from beets import config, ui
+from beets import config, ui, util
 from beets.plugins import BeetsPlugin
 from beets.autotag import match, TrackInfo
 from beets.autotag.distance import _string_dist_basic, string_dist
 from beets.importer import DuplicateAction, SingletonImportTask
-from beets.library import Item
+from beets.library import Item, ReadError
 import beetsplug.musicbrainz as mb
 
 
@@ -422,7 +422,41 @@ class NavidromePlugin(BeetsPlugin):
         command = ui.Subcommand("yt-playlists", help="generate M3U8 files from YouTube playlist order")
         command.parser.usage = "%prog SOURCES"
         command.func = self.write_playlists
-        return [command]
+        archive = ui.Subcommand("yt-archive-staging", help="archive staged uploads already represented in the library")
+        archive.parser.usage = "%prog STAGING ARCHIVE"
+        archive.func = self.archive_staging
+        return [command, archive]
+
+    def archive_staging(self, lib, opts, args):
+        if len(args) != 2:
+            raise ui.UserError("Pass the staging directory and the archive directory.")
+        staging, archive = (Path(name).resolve() for name in args)
+        if archive.is_relative_to(staging):
+            raise ui.UserError("The archive directory must be outside staging.")
+        if not staging.is_dir():
+            return
+        directory = Path(os.fsdecode(lib.directory)).resolve()
+        represented = set()
+        for item in lib.items():
+            path = Path(os.fsdecode(item.path)).resolve()
+            if path.is_relative_to(directory) and not path.is_relative_to(staging) and path.is_file():
+                represented.update(item.get("youtube_aliases", "").split())
+                if video_id := youtube_id(item):
+                    represented.add(video_id)
+
+        for path in sorted(staging.iterdir()):
+            if path.is_symlink() or not path.is_file() or path.stem not in represented:
+                continue
+            try:
+                video_id = youtube_id(Item.from_path(path))
+            except ReadError as error:
+                self._log.warning("Leaving {} in staging: {}", path.name, error)
+                continue
+            if video_id == path.stem:
+                archive.mkdir(parents=True, exist_ok=True)
+                destination = util.unique_path(str(archive / path.name))
+                util.move(path, destination)
+                self._log.info("Archived {} in {}", path.name, destination)
 
     def write_playlists(self, lib, opts, args):
         if len(args) != 1:

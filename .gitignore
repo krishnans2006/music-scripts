@@ -163,6 +163,7 @@ cython_debug/
 .commit_msg
 
 staging/
+/navidrome-beets/staging-skipped/
 staging-backup/
 staging-backup-old/
 final/
