@@ -36,7 +36,7 @@ replaygain:
   targetlevel: 89
 
 match:
-  strong_rec_thresh: 0.25
+  strong_rec_thresh: 0.20
   medium_rec_thresh: 0.32
   rec_gap_thresh: 0.15
   distance_weights:
@@ -46,6 +46,7 @@ match:
     track_artist: 2.0
   track_length_grace: 10
   track_length_max: 30
+  singleton_disambig_fields: [data_source, trackdisambig]
 
 paths:
   default: $artist - $title

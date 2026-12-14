@@ -5,8 +5,7 @@ navidrome.py - Beets companion plugin for Navidrome integration.
    - Normalizes Unicode compatibility characters (e.g. full-width punctuation) via standard NFKC.
    - Cleans generic feature/edition/video noise from title queries and distance checks.
    - Matches artist against canonical artist, credit name, or collaborator list (e.g. MILEY -> Miley Cyrus).
-   - Evaluates track distance using primary artist and clean title.
-   - Prevents automatic matches between explicitly different recording versions.
+   - Requires compatible titles, performing artists, and recording versions for quiet imports.
    - Checks explicit title languages against the MusicBrainz work's lyrics language.
 2. Enhanced LastGenre lookup for multi-artist collaborations & root genres:
    - Hooks LastFmClient and artist stage to resolve primary artist / collaborators on collaborations.
@@ -15,8 +14,7 @@ navidrome.py - Beets companion plugin for Navidrome integration.
    - Ensures all tracks have a valid genre (falls back to ['Music'] for unmatched tracks).
    - Preserves MusicBrainz authoritative multi-valued artists (----:com.apple.iTunes:ARTISTS).
    - Sets primary albumartist on singletons so Navidrome never splits tracks.
-   - Harmonizes album release dates across matching album names upon import completion.
-   - Sets compilation flag (cpil = 1) only for multi-artist albums.
+   - Uses authoritative release metadata to harmonize album tags.
 4. YouTube Music playlists:
    - Builds ordered playlists using the source URLs preserved in the library.
    - Links skipped duplicate uploads to the track Beets kept.
@@ -34,7 +32,7 @@ from pycountry import languages
 from beets import config, ui
 from beets.plugins import BeetsPlugin
 from beets.autotag import match, TrackInfo
-from beets.autotag.distance import string_dist
+from beets.autotag.distance import _string_dist_basic, string_dist
 from beets.importer import DuplicateAction, SingletonImportTask
 from beets.library import Item
 import beetsplug.musicbrainz as mb
@@ -43,11 +41,38 @@ import beetsplug.musicbrainz as mb
 YOUTUBE_URL = re.compile(
     r"https?://(?:www\.|music\.)?youtube\.com/watch\?v=([A-Za-z0-9_-]{11})(?:[&#]|$)"
 )
-TITLE_SUFFIX = re.compile(r"\s*(\([^()]+\)|\[[^\[\]]+\])$")
+TITLE_SUFFIX = re.compile(r"\s*(\([^()]+\)|\[[^\[\]]+\]|【[^】]+】)$")
+TITLE_SEPARATOR = re.compile(r"\s+[-–—]\s+")
+FEATURE_CREDIT = re.compile(r"\b(?:featuring|feat\.?|ft\.?|with)\s+(.+)", re.I)
 NON_VERSION_SUFFIX = re.compile(
-    r"(?:featuring|feat\.?|ft\.?|from)\s+.+|"
+    r"(?:featuring|feat\.?|ft\.?|from|with)\s+.+|"
     r"official|(?:official\s+)?(?:(?:music|lyrics?)\s+video|video|audio|visualizer|lyrics?)"
 )
+EDITION_SUFFIX = re.compile(
+    r"(?:(?:\d{4}\s+)?remaster(?:ed)?(?:\s+\d{4})?|"
+    r"(?:radio|single|album|studio|acoustic|live(?: acoustic)?)(?:\s+(?:version|edit|mix|recording))?|"
+    r"live\s+(?:at|from|in)\s+.+|from the vault)"
+)
+INSTRUMENTAL = re.compile(r"\b(?:instrumental|karaoke|no vocals?|backing track)\b")
+NO_RAP = re.compile(r"\b(?:no|without)\b.*\brap\b|\brap[- ]free\b")
+NAMED_EDIT = re.compile(
+    r"\b(?:re-?record(?:ed|ing)?|remix|mix|edit|version|demo|cover|a cappella|\d+[ -]*min(?:ute)?s?)\b"
+)
+DISAMBIG_VERSION = re.compile(
+    r"^(?:instrumental|karaoke|no\b|without\b|.*['’]s version\b|"
+    r".*\bremix\b|.*\b\d+[ -]*min(?:ute)?s?\b)"
+)
+ARTIST_SEPARATOR = re.compile(
+    r"\s*(?:,|&|\bfeaturing\b|\bfeat\.?(?=\s)|\bft\.?(?=\s)|"
+    r"\bwith\b|\bvs\.?(?=\s)|\s+x\s+|\s+/\s+|;)\s*",
+    re.I,
+)
+AUTO_MATCH_GUARDS = {
+    "track_title_conflict": 3.0,
+    "track_artist_conflict": 3.0,
+    "track_version": 3.0,
+    "track_language": 4.0,
+}
 
 
 def youtube_id(item: Item) -> str | None:
@@ -70,16 +95,66 @@ def clean_title_for_matching(title: str) -> str:
     return cleaned if cleaned else title
 
 
-def title_and_version_labels(title: str | None) -> tuple[str, set[str]]:
-    """Keep meaningful suffixes separate from the title used for fuzzy matching."""
-    title = unicodedata.normalize("NFKC", title or "").rstrip()
+def normalized_label(value: str) -> str:
+    value = unicodedata.normalize("NFKC", value).casefold()
+    return " ".join(value.replace("’", "'").replace("‐", "-").split())
+
+
+def version_label(label: str) -> str | None:
+    if NON_VERSION_SUFFIX.fullmatch(label) or EDITION_SUFFIX.fullmatch(label):
+        return None
+    if INSTRUMENTAL.search(label):
+        return "karaoke" if "karaoke" in label else "instrumental"
+    if NO_RAP.search(label):
+        return "no rap"
+    if label.startswith(("no ", "without ")) or NAMED_EDIT.search(label):
+        return re.sub(r"\b(\d+)[ -]*(?:minute|min)s?\b", r"\1 minute", label)
+    return None
+
+
+def title_details(title: str) -> tuple[str, set[str], set[str], list[str]]:
+    """Separate recording and credit labels, keeping ordinary subtitles in the title."""
+    base = unicodedata.normalize("NFKC", title).strip()
+    subtitles = []
     versions = set()
-    while suffix := TITLE_SUFFIX.search(title):
-        label = " ".join(suffix[1][1:-1].casefold().split())
-        if label and not NON_VERSION_SUFFIX.fullmatch(label):
-            versions.add(label)
-        title = title[:suffix.start()]
-    return " ".join(clean_title_for_matching(title).casefold().split()), versions
+    audio_languages = set()
+    guests = []
+    while suffix := TITLE_SUFFIX.search(base):
+        label = normalized_label(suffix[1][1:-1])
+        if version := version_label(label):
+            versions.add(version)
+        elif language := language_code(label, name_only=True):
+            audio_languages.add(language)
+        elif credit := FEATURE_CREDIT.fullmatch(label):
+            guests.append(credit[1])
+        elif not (NON_VERSION_SUFFIX.fullmatch(label) or EDITION_SUFFIX.fullmatch(label)):
+            subtitles.append(suffix[1])
+        base = base[:suffix.start()]
+    separators = list(TITLE_SEPARATOR.finditer(base))
+    if separators:
+        last_separator = separators[-1]
+        label = normalized_label(base[last_separator.end():])
+        if version := version_label(label):
+            versions.add(version)
+            base = base[:last_separator.start()]
+        elif EDITION_SUFFIX.fullmatch(label) or NON_VERSION_SUFFIX.fullmatch(label):
+            base = base[:last_separator.start()]
+    title = " ".join([base, *reversed(subtitles)]).strip()
+    return clean_title_for_matching(title), versions, audio_languages, guests
+
+
+def recording_versions(title_versions: set[str], disambiguation: str, album: str) -> set[str]:
+    versions = title_versions | {
+        version
+        for part in normalized_label(disambiguation).split(", ")
+        if DISAMBIG_VERSION.match(part) and (version := version_label(part))
+    }
+    # An explicit instrumental/karaoke or rerecording release can supply a label.
+    _, album_versions, _, _ = title_details(album)
+    return versions | {
+        version for version in album_versions if version in {"instrumental", "karaoke"}
+        or version.endswith("'s version")
+    }
 
 
 def language_code(value: str, *, name_only: bool = False) -> str | None:
@@ -97,10 +172,6 @@ def language_code(value: str, *, name_only: bool = False) -> str | None:
     return None
 
 
-def version_languages(labels: set[str]) -> set[str]:
-    return {code for label in labels if (code := language_code(label, name_only=True))}
-
-
 def get_effective_artist_title(artist: str, title: str) -> tuple[str, str]:
     """
     If title is formatted as 'Artist - Title' (standard in YouTube uploads where
@@ -108,9 +179,15 @@ def get_effective_artist_title(artist: str, title: str) -> tuple[str, str]:
     """
     artist = unicodedata.normalize("NFKC", artist) if artist else ""
     title = unicodedata.normalize("NFKC", title) if title else ""
-    if " - " in title and (not artist or artist.lower() not in title.lower()):
-        parts = title.split(" - ", 1)
-        return parts[0].strip(), parts[1].strip()
+    parts = TITLE_SEPARATOR.split(title, maxsplit=1)
+    if len(parts) == 2:
+        if normalized_label(parts[0]) == normalized_label(artist):
+            return artist, parts[1].strip()
+        title_base, _, _, _ = title_details(title)
+        if title_base == parts[0].strip():
+            return artist, title
+        if not artist or artist.casefold() not in title.casefold():
+            return parts[0].strip(), parts[1].strip()
     return artist, title
 
 
@@ -118,49 +195,67 @@ def get_primary_artist(artist: str) -> str:
     if not artist:
         return ""
     artist = unicodedata.normalize("NFKC", artist)
-    tokens = re.split(
-        r'\s*(?:,|&|\bfeaturing\b|\bfeat\.?|\bft\.?|\bwith\b|\bvs\.?|\bx\b|\/|;)\s*',
-        artist,
-        flags=re.IGNORECASE
-    )
+    tokens = ARTIST_SEPARATOR.split(artist, maxsplit=1)
     return tokens[0].strip() if tokens and tokens[0].strip() else artist
-
-
-def best_artist_for_info(item_artist: str, track_info: TrackInfo) -> str:
-    """Find the best-matching artist representation between canonical artist, credit, and member artists."""
-    candidates = [track_info.artist, getattr(track_info, "artist_credit", None)]
-    if getattr(track_info, "artists", None):
-        candidates.extend(track_info.artists)
-
-    best = track_info.artist or ""
-    best_dist = 1.0
-    clean_item = get_primary_artist(item_artist).lower()
-    for cand in candidates:
-        if not cand:
-            continue
-        primary = get_primary_artist(cand)
-        d = string_dist(clean_item, primary.lower())
-        if d < best_dist:
-            best_dist = d
-            best = primary
-    return best
 
 
 def parse_collaborators(artist: str) -> list[str]:
     if not artist:
         return []
     artist = unicodedata.normalize("NFKC", artist)
-    parts = re.split(
-        r'\s*(?:,|&|\bfeaturing\b|\bfeat\.?|\bft\.?|\bwith\b|\bvs\.?|\bx\b|\/|;)\s*',
-        artist,
-        flags=re.IGNORECASE
-    )
+    parts = ARTIST_SEPARATOR.split(artist)
     artists = []
     for p in parts:
         clean = p.strip().strip("'\"")
         if clean and clean not in artists:
             artists.append(clean)
     return artists
+
+
+def similar_artist(source: str, candidate: str) -> bool:
+    def name(value: str) -> str:
+        return re.sub(r"\s+(?:-\s+topic|official(?: youtube channel)?)$", "", normalized_label(value))
+
+    return string_dist(name(source), name(candidate)) <= 0.18
+
+
+def compare_credits(artist: str, guests: list[str], info: TrackInfo) -> tuple[bool, bool]:
+    """Check the lead and protect explicit guests and short performer credits."""
+    names = info.artists or parse_collaborators(info.artist)
+    credits = info.artists_credit or parse_collaborators(info.artist_credit)
+    candidate_leads = [group[0] for group in (names, credits) if group]
+    candidate_names = [*names, *credits]
+    source_names = list(dict.fromkeys(parse_collaborators(artist)))
+    whole_credit = any(
+        similar_artist(artist, name)
+        for name in (info.artist, info.artist_credit)
+        if name
+    )
+    lead_matches = whole_credit or any(
+        similar_artist(get_primary_artist(artist), name) for name in candidate_leads
+    )
+
+    def credited(name: str) -> bool:
+        # A feature credit can spell out the performer's band affiliation.
+        performer = name.split(" of ", 1)[0]
+        return any(
+            similar_artist(name, candidate) or similar_artist(performer, candidate)
+            for candidate in candidate_names
+        )
+
+    # A matching collaboration can be credited in a different order.
+    complete_credit = len(source_names) > 1 and all(map(credited, source_names))
+    lead_matches = lead_matches or complete_credit
+    if guests:
+        guests_match = all(
+            credited(guest)
+            or all(map(credited, parse_collaborators(re.sub(r"\s+and\s+", ", ", guest))))
+            for guest in guests
+        )
+        return lead_matches, guests_match
+    if not whole_credit and (len(source_names) in (2, 3) or FEATURE_CREDIT.search(artist)):
+        return lead_matches, all(map(credited, source_names[1:]))
+    return lead_matches, True
 
 
 # 1. MusicBrainz query builder and track distance
@@ -171,6 +266,7 @@ def _smart_get_search_query_with_filters(self, query_type, items, artist, name, 
     if query_type == "track":
         eff_art, eff_name = get_effective_artist_title(artist, name)
         clean_art = get_primary_artist(eff_art)
+        # Search with version labels intact so the right edition can reach the scorer.
         clean_tit = clean_title_for_matching(eff_name)
         criteria = {"artist": clean_art, "recording": clean_tit}
         return "", {k: v.lower().strip() for k, v in criteria.items() if v.strip()}
@@ -185,50 +281,49 @@ _orig_track_distance = match.track_distance
 
 def _smart_track_distance(item: Item, track_info: TrackInfo, incl_artist: bool = False):
     eff_art, eff_name = get_effective_artist_title(item.artist, item.title)
-    clean_item_title = clean_title_for_matching(eff_name)
-    primary_item_artist = get_primary_artist(eff_art)
+    source_title, source_versions, source_languages, guests = title_details(eff_name)
+    candidate_title, candidate_versions, candidate_languages, _ = title_details(track_info.title or "")
+    lead_matches, credits_match = compare_credits(eff_art, guests, track_info)
+    source_artist = get_primary_artist(eff_art)
+    candidate_artist = source_artist if lead_matches else get_primary_artist(track_info.artist)
 
-    clean_info_title = clean_title_for_matching(track_info.title)
-    primary_info_artist = best_artist_for_info(primary_item_artist, track_info)
-
-    temp_item = Item(artist=primary_item_artist, title=clean_item_title, length=item.length)
+    temp_item = Item(artist=source_artist, title=source_title, length=item.length)
     temp_info = TrackInfo(
-        title=clean_info_title,
+        title=candidate_title,
         track_id=track_info.track_id,
-        artist=primary_info_artist,
-        artist_id=track_info.artist_id,
+        artist=candidate_artist,
         length=track_info.length,
-        index=track_info.index,
-        medium=track_info.medium,
-        artist_sort=track_info.artist_sort,
-        disctitle=track_info.disctitle,
-        artist_credit=track_info.artist_credit,
         data_source=track_info.data_source,
-        data_url=track_info.data_url,
     )
     distance = _orig_track_distance(temp_item, temp_info, incl_artist)
 
-    source_title, source_versions = title_and_version_labels(eff_name)
-    candidate_title, candidate_versions = title_and_version_labels(track_info.title)
-    source_languages = version_languages(source_versions)
+    # A good aggregate score cannot compensate for a substantially different title.
+    title_delta = _string_dist_basic(source_title.replace("&", "and"), candidate_title.replace("&", "and"))
+    short_title = min(len(re.sub(r"\W", "", title)) for title in (source_title, candidate_title)) < 6
+    if not source_title or not candidate_title or title_delta > (0.20 if short_title else 0.34):
+        distance.add("track_title_conflict", 1.0)
+    artist_conflict = not credits_match or (eff_art and not lead_matches)
+
+    source_versions = recording_versions(source_versions, item.trackdisambig, item.album)
+    candidate_versions = recording_versions(
+        candidate_versions, track_info.get("trackdisambig") or "", track_info.album or ""
+    )
+    # A duet or guest version of a solo album track needs evidence in the source tags.
+    solo_album_track = item.album and not guests and len(parse_collaborators(eff_art)) == 1
+    multiple_artists = len(track_info.artists or []) > 1 or FEATURE_CREDIT.search(track_info.artist or "")
+    if solo_album_track and multiple_artists:
+        artist_conflict = True
+    if incl_artist and artist_conflict:
+        distance.add("track_artist_conflict", 1.0)
+    if source_versions != candidate_versions:
+        distance.add("track_version", 1.0)
+
     if not source_languages and (code := language_code(item.language)):
         source_languages = {code}
-    candidate_languages = version_languages(candidate_versions)
     if code := language_code(track_info.get("language") or ""):
-        candidate_languages = {code}
-    # Don't auto-apply a candidate that doesn't confirm an explicit source language.
+        candidate_languages.add(code)
     if source_languages and source_languages.isdisjoint(candidate_languages):
         distance.add("track_language", 1.0)
-
-    # Missing labels are ambiguous. Penalize cases where both sides specify
-    # a different version of the same title.
-    if (
-        source_title
-        and source_title == candidate_title
-        and source_versions - candidate_versions
-        and candidate_versions - source_versions
-    ):
-        distance.add("track_version", 1.0)
     return distance
 
 
@@ -301,13 +396,14 @@ class NavidromePlugin(BeetsPlugin):
         super().__init__()
         config["match"].add(
             {
-                "distance_weights": {"track_version": 3.0, "track_language": 4.0},
-                "max_rec": {"track_version": "medium", "track_language": "medium"},
+                "distance_weights": AUTO_MATCH_GUARDS,
+                "max_rec": dict.fromkeys(AUTO_MATCH_GUARDS, "medium"),
             }
         )
         self._log.info("Navidrome plugin active: multi-artist, genre enhancement, harmonization, and playlists enabled")
         self.register_listener("mb_track_extract", self.on_mb_track_extract)
         self.register_listener("import_begin", self.on_import_begin)
+        self.register_listener("import_task_choice", self.keep_version_title)
         self.register_listener("item_imported", self.on_item_imported)
         self.register_listener("import", self.on_import_finished)
 
@@ -393,6 +489,25 @@ class NavidromePlugin(BeetsPlugin):
 
         session.get_duplicate_action = get_duplicate_action
 
+    def keep_version_title(self, session, task):
+        if not isinstance(task, SingletonImportTask) or not isinstance(task.match, match.TrackMatch):
+            return
+        _, source_title = get_effective_artist_title(task.item.artist, task.item.title)
+        _, source_versions, _, _ = title_details(source_title)
+        info = task.match.info
+        _, candidate_versions, _, _ = title_details(info.title or "")
+        confirmed_versions = recording_versions(
+            candidate_versions, info.get("trackdisambig") or "", info.album or ""
+        )
+        if candidate_versions < source_versions <= confirmed_versions:
+            info.title = source_title
+        elif not candidate_versions & {"instrumental", "karaoke"}:
+            source_release_versions = recording_versions(source_versions, task.item.trackdisambig, task.item.album)
+            for version in ("karaoke", "instrumental"):
+                if version in source_release_versions & confirmed_versions:
+                    info.title = f"{info.title} ({version.capitalize()})"
+                    break
+
     def on_item_imported(self, lib, item: Item):
         changed = False
 
@@ -423,39 +538,30 @@ class NavidromePlugin(BeetsPlugin):
             item.try_write()
 
     def on_import_finished(self, lib, paths):
-        """Harmonize album release dates and compilation flag across imported albums."""
+        """Fill missing album tags only when tracks share a release identity."""
         albums = defaultdict(list)
         for item in lib.items():
-            if item.album:
-                albums[item.album].append(item)
+            if item.album_id:
+                albums["album", item.album_id].append(item)
+            elif item.mb_albumid:
+                albums["musicbrainz", item.mb_albumid].append(item)
 
-        for album_name, items in albums.items():
+        for items in albums.values():
             if len(items) <= 1:
                 continue
-
-            # Determine canonical date (earliest non-zero year)
-            valid_years = [i.year for i in items if i.year and i.year > 0]
-            canonical_year = min(valid_years) if valid_years else None
-
-            # Check if multi-artist compilation based on primary artist
-            primary_artists = {get_primary_artist(i.artist) for i in items}
-            is_comp = len(primary_artists) > 1
-            canonical_albumartist = "Various Artists" if is_comp else list(primary_artists)[0]
+            dates = {(i.year, i.month, i.day) for i in items if i.year}
+            credits = {(i.albumartist, tuple(i.albumartists)) for i in items if i.albumartist}
 
             for item in items:
                 updated = False
-                if canonical_year and item.year != canonical_year:
-                    item.year = canonical_year
+                if len(dates) == 1 and not item.year:
+                    item.year, item.month, item.day = next(iter(dates))
                     updated = True
-                if is_comp and not item.comp:
-                    item.comp = True
+                if len(credits) == 1 and not item.albumartist:
+                    item.albumartist, artists = next(iter(credits))
+                    item.albumartists = list(artists) or [item.albumartist]
                     updated = True
-                if item.albumartist != canonical_albumartist:
-                    item.albumartist = canonical_albumartist
-                    item.albumartists = [canonical_albumartist]
-                    updated = True
-                if updated:
+                if updated and item.try_write():
                     item.store()
-                    item.try_write()
 
         self._log.info("Navidrome album harmonization completed.")
