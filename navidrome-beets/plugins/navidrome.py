@@ -21,21 +21,32 @@ navidrome.py - Beets companion plugin for Navidrome integration.
 """
 
 import json
+import locale
 import os
 import re
+import subprocess
 import unicodedata
 from collections import defaultdict
+from functools import cache, partial
 from pathlib import Path
 
 from pycountry import languages
+from requests import RequestException, Session
 
 from beets import config, ui, util
 from beets.plugins import BeetsPlugin
 from beets.autotag import match, TrackInfo
 from beets.autotag.distance import _string_dist_basic, string_dist
-from beets.importer import DuplicateAction, SingletonImportTask
+from beets.dbcore.query import MatchQuery
+from beets.importer import Action, DuplicateAction, SingletonImportTask
 from beets.library import Item, ReadError
 import beetsplug.musicbrainz as mb
+
+try:
+    from ytmusicapi import YTMusic
+    from ytmusicapi.exceptions import YTMusicError
+except ImportError:
+    YTMusic = None
 
 
 YOUTUBE_URL = re.compile(
@@ -100,6 +111,34 @@ def normalized_label(value: str) -> str:
     return " ".join(value.replace("’", "'").replace("‐", "-").split())
 
 
+def duplicate_tags(artist: str, title: str) -> tuple[str, str]:
+    return (
+        re.sub(r"[\W_]+", "", normalized_label(artist)),
+        re.sub(r"[\W_]+", "", normalized_label(title)),
+    )
+
+
+def matching_duplicate_tags(source: tuple[str, str], existing: Item) -> bool:
+    kept = duplicate_tags(existing.artist, existing.title)
+    return all(
+        not incoming or not stored or incoming == stored
+        for incoming, stored in zip(source, kept)
+    )
+
+
+def audio_hash(item: Item) -> bytes | None:
+    try:
+        return subprocess.check_output(
+            [
+                "ffmpeg", "-nostdin", "-v", "error", "-i", item.filepath,
+                "-map", "0:a:0", "-c:a", "pcm_f32le", "-f", "hash", "-hash", "sha256", "-",
+            ],
+            stderr=subprocess.DEVNULL,
+        ).strip()
+    except (OSError, subprocess.CalledProcessError):
+        return None
+
+
 def version_label(label: str) -> str | None:
     if NON_VERSION_SUFFIX.fullmatch(label) or EDITION_SUFFIX.fullmatch(label):
         return None
@@ -141,6 +180,22 @@ def title_details(title: str) -> tuple[str, set[str], set[str], list[str]]:
             base = base[:last_separator.start()]
     title = " ".join([base, *reversed(subtitles)]).strip()
     return clean_title_for_matching(title), versions, audio_languages, guests
+
+
+def youtube_music_track(catalog: YTMusic, video_id: str) -> tuple[str, list[str]] | None:
+    """Read the playback catalog row for the exact upload, including its version title."""
+    for track in catalog.get_watch_playlist(videoId=video_id, limit=1).get("tracks") or []:
+        if track.get("videoId") == video_id:
+            artists = [artist["name"] for artist in track.get("artists") or [] if artist.get("name")]
+            if track.get("title") and artists:
+                return track["title"], artists
+    return None
+
+
+def catalog_duplicate_tags(title: str, artists: list[str]) -> tuple[str, str]:
+    base, versions, audio_languages, guests = title_details(title)
+    title = " ".join([base, *sorted(versions), *sorted(audio_languages), *sorted(guests)])
+    return duplicate_tags(", ".join(artists), title)
 
 
 def recording_versions(title_versions: set[str], disambiguation: str, album: str) -> set[str]:
@@ -504,19 +559,74 @@ class NavidromePlugin(BeetsPlugin):
 
     def on_import_begin(self, session):
         resolve_duplicate = session.get_duplicate_action
+        catalog = None
+
+        @cache
+        def catalog_track(video_id):
+            nonlocal catalog
+            if video_id and YTMusic is not None:
+                try:
+                    if catalog is None:
+                        requests_session = Session()
+                        requests_session.request = partial(requests_session.request, timeout=5)
+                        current_locale = locale.setlocale(locale.LC_ALL)
+                        try:
+                            catalog = YTMusic(requests_session=requests_session)
+                        finally:
+                            locale.setlocale(locale.LC_ALL, current_locale)
+                    return youtube_music_track(catalog, video_id)
+                except (
+                    RequestException, YTMusicError, json.JSONDecodeError, LookupError, TypeError,
+                ) as error:
+                    self._log.debug("YouTube Music lookup failed for {}: {}", video_id, error)
+            return None
 
         # Keep both source IDs when Beets keeps one of two matching uploads.
         def get_duplicate_action(task, duplicates):
             action = resolve_duplicate(task, duplicates)
             if action != DuplicateAction.SKIP or not isinstance(task, SingletonImportTask):
                 return action
-            if len(duplicates) != 1:
+
+            video_id = youtube_id(task.item)
+            if not video_id or any(video_id == youtube_id(item) for item in duplicates):
+                return action
+            # A previously kept upload can have different tags from this match.
+            if session.lib.items(MatchQuery("comments", task.item.comments)).get():
                 return action
 
-            existing = duplicates[0]
-            video_id = youtube_id(task.item)
+            digest = audio_hash(task.item)
+            matches = [item for item in duplicates if digest and digest == audio_hash(item)]
+            if not matches:
+                # Compare source tags before applying the proposed MusicBrainz match.
+                source_tags = duplicate_tags(task.item.artist, task.item.title)
+                matches = [item for item in duplicates if matching_duplicate_tags(source_tags, item)]
+                source = catalog_track(video_id) if matches else None
+                if source:
+                    source_key = catalog_duplicate_tags(*source)
+                    matches = [
+                        item for item in matches
+                        if not (track := catalog_track(youtube_id(item)))
+                        or catalog_duplicate_tags(*track) == source_key
+                    ]
+
+                if not matches:
+                    if source:
+                        title, artists = source
+                        task.item.title = title
+                        task.item.artist = ", ".join(artists)
+                        task.item.artists = artists
+                        task.set_choice(Action.RETAG)
+                    else:
+                        task.set_choice(Action.ASIS)
+                    self._log.info("Keeping {} as a separate upload", video_id)
+                    return DuplicateAction.KEEP
+
+            if len(matches) != 1:
+                return action
+
+            existing = matches[0]
             aliases = existing.get("youtube_aliases", "").split()
-            if video_id and video_id != youtube_id(existing) and video_id not in aliases:
+            if video_id not in aliases:
                 existing["youtube_aliases"] = " ".join([*aliases, video_id])
                 existing.store()
             return action
